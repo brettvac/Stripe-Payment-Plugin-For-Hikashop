@@ -1,27 +1,31 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <changelogs>
     <changelog>
-        <element>stripe</element>
-        <type>plugin</type>
-        <version>1.1</version>
-        <change>
-            <item>Updated extension metadata to reflect the Joomla package, subpackage, and version information.</item>
-            <item>Removed the explicit cart removal instruction when initiating Stripe Checkout.</item>
-            <item>Replaced jQuery-based redirection with native JavaScript.</item>
-            <item>Replaced the redirect button with a fallback hyperlink.</item>
-            <item>Improved JavaScript and HTML output security through proper encoding of dynamic values.</item>
-        </change>
-        <fix>
-            <item>Improved Stripe Checkout URL validation and error handling.</item>
-            <item>Enhanced debug logging while avoiding exposure of the complete Checkout URL.</item>
-        </fix>
+      <element>stripe</element>
+      <type>plugin</type>
+      <version>1.1</version>
+      <change>
+          <item>Updated extension metadata to reflect the Joomla package, subpackage, and version information.</item>
+          <item>Removed the explicit cart removal instruction when initiating Stripe Checkout.</item>
+          <item>Replaced jQuery-based redirection with native JavaScript.</item>
+          <item>Replaced the redirect button with a fallback hyperlink.</item>
+          <item>Improved JavaScript and HTML output security through proper encoding of dynamic values.</item>
+          <item>Replaced cart-dependent order retrieval with HikaShop's loadFullOrder() method to access complete order, customer, and product data.</item>
+          <item>Updated order processing to use stored order data rather than relying on the current shopping cart.</item>
+          <item>Added a cart-clearing helper function to manage cart cleanup independently of Stripe Checkout session creation.</item>
+      </change>
+      <fix>
+          <item>Improved Stripe Checkout URL validation and error handling.</item>
+          <item>Enhanced debug logging while avoiding exposure of the complete Checkout URL.</item>
+          <item>Prevented order processing from depending on cart data that may have already been cleared by HikaShop.</item>
+      </fix>
     </changelog>
     <changelog>
-        <element>stripe</element>
-        <type>plugin</type>
-        <version>1.0</version>
-        <addition>
-            <item>Initial release of the Stripe Payment Plugin for HikaShop.</item>
-        </addition>
+      <element>stripe</element>
+      <type>plugin</type>
+      <version>1.0</version>
+      <addition>
+          <item>Initial release of the Stripe Payment Plugin for HikaShop.</item>
+      </addition>
     </changelog>
 </changelogs>

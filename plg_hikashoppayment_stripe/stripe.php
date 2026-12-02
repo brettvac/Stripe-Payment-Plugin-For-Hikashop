@@ -536,9 +536,7 @@ class plgHikashoppaymentStripe extends hikashopPaymentPlugin
         
         return $redirectUrl;
     }
-
-
-
+    
     /**
      * Create the Stripe Checkout Session.
      *
@@ -552,9 +550,20 @@ class plgHikashoppaymentStripe extends hikashopPaymentPlugin
     {
         parent::onAfterOrderConfirm($order, $methods, $method_id);
 
+        // Load the complete order, including customer, products and addresses.
+        $orderClass = hikashop_get('class.order');
+        $order = $orderClass->loadFullOrder((int) $order->order_id, true, false);
+
+        if (empty($order)) {
+            hikashop_writeToLog('Stripe Checkout error: Unable to load full order.');
+            return false;
+        }
+
         if (!$this->init()) {
             return false;
         }
+
+        $customerUser = isset($order->customer) ? $order->customer : null;
 
         $secretKey = isset($this->payment_params->secret_key) ? trim((string) $this->payment_params->secret_key) : '';
         $publishableKey = isset($this->payment_params->publishable_key) ? trim((string) $this->payment_params->publishable_key) : '';
@@ -608,11 +617,12 @@ class plgHikashoppaymentStripe extends hikashopPaymentPlugin
             return false;
         }
 
+        // Retrieve an existing Stripe customer, if available.
         $customer = null;
         $customerId = null;
 
-        if (!empty($this->user->user_params) && !empty($this->user->user_params->stripe_customer_id)) {
-            $customerId = $this->user->user_params->stripe_customer_id;
+        if (!empty($customerUser->user_params) && !empty($customerUser->user_params->stripe_customer_id)) {
+            $customerId = $customerUser->user_params->stripe_customer_id;
 
             try {
                 $customer = $stripe->customers->retrieve($customerId);
@@ -621,21 +631,24 @@ class plgHikashoppaymentStripe extends hikashopPaymentPlugin
             }
         }
 
+        // Create a Stripe customer when enabled and no existing customer is available.
         $createCustomer = isset($this->payment_params->create_customer) && ($this->payment_params->create_customer == '1' || $this->payment_params->create_customer === true);
 
-        if ($customer === null && $createCustomer && !empty($this->user->user_email)) {
+        if ($customer === null && $createCustomer && !empty($customerUser->user_email)) {
             try {
-                $billing = isset($order->cart->billing_address) ? $order->cart->billing_address : null;
+                $billing = isset($order->billing_address) ? $order->billing_address : null;
                 $firstName = isset($billing->address_firstname) ? $billing->address_firstname : '';
                 $lastName = isset($billing->address_lastname) ? $billing->address_lastname : '';
+
                 $customer = $stripe->customers->create(array(
-                    'email' => $this->user->user_email,
+                    'email' => $customerUser->user_email,
                     'name' => trim($firstName . ' ' . $lastName)
                 ));
 
+                // Save the Stripe customer ID to the HikaShop customer record.
                 $user = new \stdClass();
-                $user->user_id = $this->user->user_id;
-                $user->user_params = $this->user->user_params;
+                $user->user_id = $customerUser->user_id;
+                $user->user_params = $customerUser->user_params;
 
                 if (!is_object($user->user_params)) {
                     $user->user_params = new \stdClass();
@@ -643,28 +656,42 @@ class plgHikashoppaymentStripe extends hikashopPaymentPlugin
 
                 $user->user_params->stripe_customer_id = $customer->id;
                 hikashop_get('class.user')->save($user);
+
             } catch (\Throwable $e) {
                 hikashop_writeToLog('Stripe customer creation error: ' . $e->getMessage());
             }
         }
 
         $currencyCode = strtolower($this->currency->currency_code);
-        $fractionDigits = isset($this->currency->currency_locale['int_frac_digits']) ? (int) $this->currency->currency_locale['int_frac_digits'] : 2;
-        $toStripeAmount = static function ($amount) use ($fractionDigits) { return (int) round((float) $amount * ($fractionDigits === 0 ? 1 : 100)); };
+        $fractionDigits = isset($this->currency->currency_locale['int_frac_digits'])
+            ? (int) $this->currency->currency_locale['int_frac_digits']
+            : 2;
 
+        $toStripeAmount = static function ($amount) use ($fractionDigits) {
+            return (int) round((float) $amount * pow(10, $fractionDigits));
+        };
+
+        // Build Stripe line items using the products stored in the order.
         $lineItems = array();
+
         $itemsDetails = isset($this->payment_params->items_details) && ($this->payment_params->items_details == '1' || $this->payment_params->items_details === true);
 
-        if (!empty($order->cart->products) && $itemsDetails) {
+        if (!empty($order->products) && $itemsDetails) {
             $hsConfig = hikashop_config();
             $uploadFolder = $hsConfig->get('uploadfolder');
             $baseUrl = rtrim(HIKASHOP_LIVE, '/') . '/' . ltrim($uploadFolder, '/');
 
-            foreach ($order->cart->products as $product) {
+            foreach ($order->products as $product) {
                 $price = (float) $product->order_product_price;
                 $price += (float) (isset($product->order_product_tax) ? $product->order_product_tax : 0);
 
-                $productData = array('name' => strip_tags($product->order_product_name));
+                $productName = isset($product->order_product_name)
+                    ? $product->order_product_name
+                    : (isset($product->product_name) ? $product->product_name : 'Product');
+
+                $productData = array(
+                    'name' => strip_tags($productName)
+                );
 
                 if (!empty($product->order_product_code)) {
                     $productData['description'] = $product->order_product_code;
@@ -694,39 +721,46 @@ class plgHikashoppaymentStripe extends hikashopPaymentPlugin
                 );
             }
         } else {
-            $total = 0.0;
-
-            if (isset($order->cart->full_total->prices[0]->price_value_with_tax)) {
-                $total = (float) $order->cart->full_total->prices[0]->price_value_with_tax;
-            }
+            // Use the stored order total instead of cart totals.
+            $total = isset($order->order_full_price)
+                ? (float) $order->order_full_price
+                : 0.0;
 
             $lineItems[] = array(
                 'price_data' => array(
                     'currency' => $currencyCode,
                     'unit_amount' => $toStripeAmount($total),
-                    'product_data' => array('name' => Text::_('ORDER_NUMBER') . ' : ' . $order->order_number)
+                    'product_data' => array(
+                        'name' => Text::_('ORDER_NUMBER') . ' : ' . $order->order_number
+                    )
                 ),
                 'quantity' => 1
             );
         }
 
+        // Add shipping fees.
         if (!empty($order->order_shipping_price) && bccomp((string) $order->order_shipping_price, '0', 5) !== 0) {
             $lineItems[] = array(
                 'price_data' => array(
                     'currency' => $currencyCode,
                     'unit_amount' => $toStripeAmount($order->order_shipping_price),
-                    'product_data' => array('name' => Text::_('SHIPPING_FEE') ?: 'Shipping Fee')
+                    'product_data' => array(
+                        'name' => Text::_('SHIPPING_FEE') ?: 'Shipping Fee'
+                    )
                 ),
                 'quantity' => 1
             );
         }
 
+        // Add payment fees.
         if (!empty($order->order_payment_price) && bccomp((string) $order->order_payment_price, '0', 5) !== 0) {
             $lineItems[] = array(
                 'price_data' => array(
                     'currency' => $currencyCode,
                     'unit_amount' => $toStripeAmount($order->order_payment_price),
-                    'product_data' => array('name' => Text::_('PAYMENT_FEE') ?: 'Payment Fee')
+                    'product_data' => array(
+                        'name' => Text::_('PAYMENT_FEE') ?: 'Payment Fee'
+                    )
                 ),
                 'quantity' => 1
             );
@@ -754,6 +788,7 @@ class plgHikashoppaymentStripe extends hikashopPaymentPlugin
             'line_items' => $lineItems
         );
 
+        // Apply the order discount through a Stripe coupon when enabled.
         $couponDetails = isset($this->payment_params->coupon_details) && ($this->payment_params->coupon_details == '1' || $this->payment_params->coupon_details === true);
 
         if (!empty($order->order_discount_price) && bccomp((string) $order->order_discount_price, '0', 5) !== 0 && $couponDetails) {
@@ -767,20 +802,26 @@ class plgHikashoppaymentStripe extends hikashopPaymentPlugin
                     'duration' => 'once'
                 ));
 
-                $sessionAttrs['discounts'] = array(array('coupon' => $coupon->id));
+                $sessionAttrs['discounts'] = array(
+                    array('coupon' => $coupon->id)
+                );
+
             } catch (\Throwable $e) {
                 hikashop_writeToLog('Stripe coupon creation error: ' . $e->getMessage());
             }
         }
 
+        // Associate the Stripe customer or customer email with the session.
         if (!empty($customer->id)) {
             $sessionAttrs['customer'] = $customer->id;
-        } elseif (!empty($this->user->user_email)) {
-            $sessionAttrs['customer_email'] = $this->user->user_email;
+        } elseif (!empty($customerUser->user_email)) {
+            $sessionAttrs['customer_email'] = $customerUser->user_email;
         }
 
+        // Create the Stripe Checkout Session.
         try {
             $session = $stripe->checkout->sessions->create($sessionAttrs);
+
         } catch (\Throwable $e) {
             $reason = Text::sprintf('HIKASHOP_STRIPE_CHECKOUT_ERROR_SESSION_CREATION_FAILED', $e->getMessage());
             $this->cancelOrderOnError($order, $reason);
@@ -797,6 +838,7 @@ class plgHikashoppaymentStripe extends hikashopPaymentPlugin
         $this->stripe_session_id = $session->id;
         $this->stripe_session_url = isset($session->url) ? $session->url : '';
 
+        // Store the Stripe session ID and payment intent in the order parameters.
         $paymentParams = isset($order->order_payment_params) ? $order->order_payment_params : null;
 
         if (!empty($paymentParams) && is_string($paymentParams)) {
@@ -816,20 +858,67 @@ class plgHikashoppaymentStripe extends hikashopPaymentPlugin
         $updateOrder = new \stdClass();
         $updateOrder->order_id = $order->order_id;
         $updateOrder->order_payment_params = serialize($paymentParams);
-        hikashop_get('class.order')->save($updateOrder);
 
-        if (isset($this->payment_params->debug) && ($this->payment_params->debug == '1' )) {
-            $result = hikashop_get('class.order')->save($updateOrder);
+        $saveResult = $orderClass->save($updateOrder);
 
+        if (isset($this->payment_params->debug) && ($this->payment_params->debug == '1')) {
             hikashop_writeToLog(
                 'Stripe session ID saved: order_id=' . (int) $order->order_id .
                 ' | session_id=' . $session->id .
-                ' | save_result=' . var_export($result, true)
+                ' | save_result=' . var_export($saveResult, true)
             );
         }
 
         return $this->showPage('end');
+    }
 
+    /**
+     * Clear the customer's cart after successful Stripe payment.
+     *
+     * This must only be called from the customer's return request, not from the Stripe webhook.
+     *
+     * @param object $order
+     * @return bool
+     */
+    protected function cleanCartAfterSuccessfulPayment($order)
+    {
+        if (empty($order) || empty($order->order_id)) {
+            return false;
+        }
+
+        // Match the verified status used by the Stripe webhook. Fall back to 'confirmed' if not configured.
+        if (
+            isset($this->payment_params->verified_status) &&
+            !empty($this->payment_params->verified_status)
+        ) {
+            $verifiedStatus = $this->payment_params->verified_status;
+        } else {
+            $verifiedStatus = 'confirmed';
+        }
+
+        // Never clear the cart for an unpaid or unconfirmed order.
+        if ($order->order_status !== $verifiedStatus) {
+            if (isset($this->payment_params->debug) && $this->payment_params->debug == '1') {
+                hikashop_writeToLog(
+                    'Stripe cart not cleared. Order ' . $order->order_id .
+                    ' has status ' . $order->order_status .
+                    ', expected ' . $verifiedStatus
+                );
+            }
+
+            return false;
+        }
+
+        $cartClass = hikashop_get('class.cart');
+        $cartClass->cleanCartFromSession();
+
+        if (isset($this->payment_params->debug) && $this->payment_params->debug == '1') {
+            hikashop_writeToLog(
+                'Stripe cart cleared after successful payment. Order ID: ' . $order->order_id
+            );
+        }
+
+        return true;
     }
 
     /**
@@ -1111,6 +1200,21 @@ class plgHikashoppaymentStripe extends hikashopPaymentPlugin
             return false;
         }
 
+        // Reload the complete order to obtain its latest status. The Stripe webhook may have confirmed payment while the customer was being redirected back to the site.
+        $orderClass = hikashop_get('class.order');
+
+        $order = $orderClass->loadFullOrder(
+            (int) $orderId,
+            true,
+            false
+        );
+
+        // Clear the customer's cart only if the order has reached the verified payment status.
+        if (!empty($order)) {
+            $this->cleanCartAfterSuccessfulPayment($order);
+        }
+
+        // Preserve the existing redirect behavior.
         $redirectUrl = $this->buildRedirectUrl($dbOrder, $itemId);
 
         $app->redirect($redirectUrl);
